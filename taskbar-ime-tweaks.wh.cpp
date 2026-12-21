@@ -1,8 +1,8 @@
 // ==WindhawkMod==
-// @id              taskbar-ime-left
-// @name            Taskbar IME Left of Chevron
-// @description     Moves the Windows 11 taskbar IME / language indicator (NonActivatableStack) to the left of the tray chevron and pinned icons (NotifyIconStack), with customizable width, margins, vertical alignment, and anti-jitter fixed width.
-// @version         1.3.0
+// @id              taskbar-ime-tweaks
+// @name            Taskbar IME Tweaks
+// @description     Customize the Windows 11 taskbar IME / language indicator: fixed anti-jitter width, centered compact icons, baseline alignment, margins, and optional repositioning to the left of the tray chevron (^).
+// @version         1.4.0
 // @author          BoYanZh
 // @github          https://github.com/BoYanZh
 // @include         explorer.exe
@@ -12,29 +12,41 @@
 
 // ==WindhawkModReadme==
 /*
-# Taskbar IME Left of Chevron
+# Taskbar IME Tweaks
 
-Moves the Windows 11 system tray IME / language indicator (`NonActivatableStack`)
-to the left of the tray overflow chevron (`^`) and pinned icons
-(`NotifyIconStack`).
+Customizes the Windows 11 system tray IME / language indicator
+(`NonActivatableStack`, e.g. `中` / `拼` / `ENG`):
 
-Features:
-- Uniform compact icon width for IME icons (`中` / `拼` / `ENG`) with centered glyphs.
-- Customizable left/right container margins.
-- Vertical baseline alignment tweak for the main language indicator (`拼`).
-- Optional fixed 2-icon minimum width (right-aligned) so switching between
-  Chinese (2 icons) and English (1 icon) causes zero taskbar shifting/jitter.
+- **Fixed anti-jitter width**: Locks the IME container minimum width to 2 icons
+  (`2 × imeIconWidth`) with configurable alignment (`center` / `right` / `left`)
+  so switching between 2-icon IME (e.g. Chinese) and 1-icon IME (e.g. English)
+  causes zero horizontal shifting on the taskbar.
+- **Uniform compact icon width**: Normalizes the oversized default language
+  button width (44 DIP) and centers glyphs cleanly inside the hover box.
+- **Baseline alignment**: Optional top offset (in DIPs) for the main language
+  indicator (`拼` / `ENG`) to align its vertical baseline with the IME mode icon
+  (`中`).
+- **Optional repositioning**: Keep the IME indicator in its native position or
+  move it to the left of the tray overflow chevron (`^`) and pinned icons.
+- **Clean unload**: Restores original order, widths, margins, and alignment when
+  disabled or unloaded without restarting `explorer.exe`.
 */
 // ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
+- imePosition: default
+  $name: IME position
+  $description: Where to place the IME / language indicator on the system tray.
+  $options:
+  - default: Native position (default)
+  - leftOfChevron: Left of tray chevron (^)
 - imeIconWidth: 30
   $name: IME icon width
   $description: >-
     Width (in DIPs) of each IME icon inside NonActivatableStack.
     Set to 0 to keep the Windows default width.
-- imeMarginLeft: 6
+- imeMarginLeft: 0
   $name: IME container left margin
   $description: Left margin (in DIPs) of the IME stack container.
 - imeMarginRight: 0
@@ -83,7 +95,13 @@ Features:
 
 using namespace winrt::Windows::UI::Xaml;
 
+enum class ImePosition {
+    Default,
+    LeftOfChevron,
+};
+
 struct {
+    ImePosition imePosition;
     int imeIconWidth;
     int imeMarginLeft;
     int imeMarginRight;
@@ -406,9 +424,6 @@ void ApplyImeStackSizing(FrameworkElement imeStack) {
     auto iconStack = content ? FindChildByName(content, L"IconStack") : nullptr;
 
     if (g_settings.lockTwoIconWidth) {
-        // Lock minimum width to 2 icons and align the stack inside (default
-        // Center) so switching between 2-icon (Chinese) and 1-icon (English)
-        // IME never shifts surrounding taskbar elements.
         SaveWidthOnce(imeStack);
         imeStack.MinWidth(targetW * 2.0);
         if (content) {
@@ -482,44 +497,91 @@ void ApplyImeStackSizing(FrameworkElement imeStack) {
     imeStack.InvalidateArrange();
 }
 
+void RestoreOrderForContainer(FrameworkElement systemTrayFrameGrid) {
+    if (auto grid = systemTrayFrameGrid.try_as<Controls::Grid>()) {
+        if (!g_savedGridStates) {
+            return;
+        }
+        for (auto it = g_savedGridStates->begin();
+             it != g_savedGridStates->end();) {
+            auto savedGrid = it->grid.get();
+            if (!savedGrid) {
+                it = g_savedGridStates->erase(it);
+                continue;
+            }
+            if (savedGrid == grid) {
+                for (const auto& sc : it->columns) {
+                    if (auto fe = sc.element.get()) {
+                        Controls::Grid::SetColumn(fe, sc.originalCol);
+                    }
+                }
+                auto colDefs = grid.ColumnDefinitions();
+                if (colDefs.Size() == it->originalColWidths.size()) {
+                    for (uint32_t i = 0; i < colDefs.Size(); i++) {
+                        colDefs.GetAt(i).Width(it->originalColWidths[i]);
+                    }
+                }
+                grid.InvalidateMeasure();
+                grid.InvalidateArrange();
+                it = g_savedGridStates->erase(it);
+                return;
+            }
+            ++it;
+        }
+        return;
+    }
+
+    if (auto panel = systemTrayFrameGrid.try_as<Controls::Panel>()) {
+        if (!g_savedPanelStates) {
+            return;
+        }
+        auto children = panel.Children();
+        uint32_t count = children.Size();
+        for (auto it = g_savedPanelStates->begin();
+             it != g_savedPanelStates->end();) {
+            auto savedPanel = it->panel.get();
+            if (!savedPanel) {
+                it = g_savedPanelStates->erase(it);
+                continue;
+            }
+            if (savedPanel == panel) {
+                auto savedIme = it->imeStack.get();
+                if (savedIme && count > 0) {
+                    uint32_t curIdx = 0;
+                    if (children.IndexOf(savedIme, curIdx)) {
+                        uint32_t targetIdx =
+                            std::min(it->originalIndex, count - 1);
+                        if (curIdx != targetIdx) {
+                            children.Move(curIdx, targetIdx);
+                            panel.InvalidateMeasure();
+                            panel.InvalidateArrange();
+                        }
+                    }
+                }
+                it = g_savedPanelStates->erase(it);
+                return;
+            }
+            ++it;
+        }
+    }
+}
+
 bool ApplySystemTrayFrameGridOrder(FrameworkElement systemTrayFrameGrid,
                                    bool restore) {
+    if (restore) {
+        RestoreOrderForContainer(systemTrayFrameGrid);
+        return true;
+    }
+
+    bool moveLeft = (g_settings.imePosition == ImePosition::LeftOfChevron);
+    if (!moveLeft) {
+        RestoreOrderForContainer(systemTrayFrameGrid);
+    }
+
     // Case 1: Grid container
     if (auto grid = systemTrayFrameGrid.try_as<Controls::Grid>()) {
         auto children = grid.Children();
         uint32_t count = children.Size();
-
-        if (restore) {
-            if (!g_savedGridStates) {
-                return false;
-            }
-            for (auto it = g_savedGridStates->begin();
-                 it != g_savedGridStates->end();) {
-                auto savedGrid = it->grid.get();
-                if (!savedGrid) {
-                    it = g_savedGridStates->erase(it);
-                    continue;
-                }
-                if (savedGrid == grid) {
-                    for (const auto& sc : it->columns) {
-                        if (auto fe = sc.element.get()) {
-                            Controls::Grid::SetColumn(fe, sc.originalCol);
-                        }
-                    }
-                    auto colDefs = grid.ColumnDefinitions();
-                    if (colDefs.Size() == it->originalColWidths.size()) {
-                        for (uint32_t i = 0; i < colDefs.Size(); i++) {
-                            colDefs.GetAt(i).Width(it->originalColWidths[i]);
-                        }
-                    }
-                    grid.InvalidateArrange();
-                    it = g_savedGridStates->erase(it);
-                    return true;
-                }
-                ++it;
-            }
-            return false;
-        }
 
         FrameworkElement notifyStack = nullptr;
         FrameworkElement imeStack = nullptr;
@@ -537,11 +599,15 @@ bool ApplySystemTrayFrameGridOrder(FrameworkElement systemTrayFrameGrid,
             }
         }
 
-        if (!notifyStack || !imeStack) {
+        if (!imeStack) {
             return false;
         }
 
         ApplyImeStackSizing(imeStack);
+
+        if (!moveLeft || !notifyStack) {
+            return true;
+        }
 
         int notifyCol = Controls::Grid::GetColumn(notifyStack);
         int imeCol = Controls::Grid::GetColumn(imeStack);
@@ -607,39 +673,6 @@ bool ApplySystemTrayFrameGridOrder(FrameworkElement systemTrayFrameGrid,
         auto children = panel.Children();
         uint32_t count = children.Size();
 
-        if (restore) {
-            if (!g_savedPanelStates) {
-                return false;
-            }
-            for (auto it = g_savedPanelStates->begin();
-                 it != g_savedPanelStates->end();) {
-                auto savedPanel = it->panel.get();
-                if (!savedPanel) {
-                    it = g_savedPanelStates->erase(it);
-                    continue;
-                }
-                if (savedPanel == panel) {
-                    auto savedIme = it->imeStack.get();
-                    if (savedIme) {
-                        uint32_t curIdx = 0;
-                        if (children.IndexOf(savedIme, curIdx)) {
-                            uint32_t targetIdx =
-                                std::min(it->originalIndex, count - 1);
-                            if (curIdx != targetIdx) {
-                                children.Move(curIdx, targetIdx);
-                                panel.InvalidateMeasure();
-                                panel.InvalidateArrange();
-                            }
-                        }
-                    }
-                    it = g_savedPanelStates->erase(it);
-                    return true;
-                }
-                ++it;
-            }
-            return false;
-        }
-
         uint32_t notifyIdx = UINT32_MAX;
         uint32_t imeIdx = UINT32_MAX;
         FrameworkElement imeStack = nullptr;
@@ -658,11 +691,15 @@ bool ApplySystemTrayFrameGridOrder(FrameworkElement systemTrayFrameGrid,
             }
         }
 
-        if (notifyIdx == UINT32_MAX || imeIdx == UINT32_MAX) {
+        if (!imeStack) {
             return false;
         }
 
         ApplyImeStackSizing(imeStack);
+
+        if (!moveLeft || notifyIdx == UINT32_MAX) {
+            return true;
+        }
 
         if (imeIdx <= notifyIdx) {
             return true;
@@ -921,6 +958,15 @@ bool RunFromWindowThread(HWND hWnd,
 }
 
 void LoadSettings() {
+    PCWSTR pos = Wh_GetStringSetting(L"imePosition");
+    g_settings.imePosition = ImePosition::Default;
+    if (pos) {
+        if (wcscmp(pos, L"leftOfChevron") == 0) {
+            g_settings.imePosition = ImePosition::LeftOfChevron;
+        }
+        Wh_FreeStringSetting(pos);
+    }
+
     g_settings.imeIconWidth = Wh_GetIntSetting(L"imeIconWidth");
     g_settings.imeMarginLeft = Wh_GetIntSetting(L"imeMarginLeft");
     g_settings.imeMarginRight = Wh_GetIntSetting(L"imeMarginRight");
