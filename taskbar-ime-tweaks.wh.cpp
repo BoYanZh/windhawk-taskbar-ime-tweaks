@@ -2,7 +2,7 @@
 // @id              taskbar-ime-tweaks
 // @name            Taskbar IME Tweaks
 // @description     Customize the Windows 11 taskbar IME / language indicator: fixed anti-jitter width, centered compact icons, baseline alignment, margins, and optional repositioning to the left of the tray chevron (^).
-// @version         1.4.0
+// @version         1.5.0
 // @author          BoYanZh
 // @github          https://github.com/BoYanZh
 // @include         explorer.exe
@@ -147,10 +147,17 @@ struct SavedWidthState {
     Thickness originalPadding;
 };
 
+struct VisibilityCallbackEntry {
+    winrt::weak_ref<FrameworkElement> element;
+    int64_t token;
+};
+
 std::optional<std::vector<SavedGridState>> g_savedGridStates;
 std::optional<std::vector<SavedPanelState>> g_savedPanelStates;
 std::optional<std::vector<SavedMarginState>> g_savedMarginStates;
 std::optional<std::vector<SavedWidthState>> g_savedWidthStates;
+std::optional<std::vector<VisibilityCallbackEntry>> g_visibilityCallbacks;
+bool g_inApplyImeSizing = false;
 
 constexpr PCWSTR kImeStackName = L"NonActivatableStack";
 constexpr PCWSTR kNotifyStackName = L"NotifyIconStack";
@@ -405,10 +412,31 @@ void NormalizeInnerContent(FrameworkElement el, double targetW, int depth) {
     }
 }
 
-void ApplyImeStackSizing(FrameworkElement imeStack) {
-    if (!imeStack) {
+void UnregisterVisibilityCallbacks() {
+    if (!g_visibilityCallbacks) {
         return;
     }
+    for (const auto& entry : *g_visibilityCallbacks) {
+        if (auto el = entry.element.get()) {
+            el.UnregisterPropertyChangedCallback(
+                UIElement::VisibilityProperty(), entry.token);
+        }
+    }
+    g_visibilityCallbacks->clear();
+}
+
+void WatchVisibilityOnce(FrameworkElement el,
+                         winrt::weak_ref<FrameworkElement> imeStackWeak);
+
+void ApplyImeStackSizing(FrameworkElement imeStack) {
+    if (!imeStack || g_inApplyImeSizing || g_unloading) {
+        return;
+    }
+
+    g_inApplyImeSizing = true;
+    struct ResetGuard {
+        ~ResetGuard() { g_inApplyImeSizing = false; }
+    } resetGuard;
 
     SaveMarginOnce(imeStack);
     Thickness m = imeStack.Margin();
@@ -453,7 +481,16 @@ void ApplyImeStackSizing(FrameworkElement imeStack) {
         return;
     }
 
-    EnumChildElements(child, [targetW](FrameworkElement item) {
+    struct IconEntry {
+        FrameworkElement item;
+        FrameworkElement iconView;
+        bool isVisible;
+    };
+    std::vector<IconEntry> entries;
+    int visibleCount = 0;
+    winrt::weak_ref<FrameworkElement> imeStackWeak = imeStack;
+
+    EnumChildElements(child, [&](FrameworkElement item) {
         if (winrt::get_class_name(item) !=
             L"Windows.UI.Xaml.Controls.ContentPresenter") {
             return false;
@@ -463,16 +500,37 @@ void ApplyImeStackSizing(FrameworkElement imeStack) {
             return false;
         }
 
+        WatchVisibilityOnce(item, imeStackWeak);
+        WatchVisibilityOnce(iconView, imeStackWeak);
+
+        bool vis = (item.Visibility() == Visibility::Visible &&
+                    iconView.Visibility() == Visibility::Visible);
+        if (vis) {
+            visibleCount++;
+        }
+        entries.push_back({item, iconView, vis});
+        return false;
+    });
+
+    double effectiveW =
+        (g_settings.lockTwoIconWidth && visibleCount == 1)
+            ? (targetW * 2.0)
+            : targetW;
+
+    for (const auto& entry : entries) {
+        auto const& iconView = entry.iconView;
+        double w = entry.isVisible ? effectiveW : targetW;
+
         if (g_settings.imeIconWidth > 0) {
             SaveWidthOnce(iconView);
-            iconView.Width(targetW);
+            iconView.Width(w);
             iconView.MinWidth(0);
         }
 
         if (auto containerGrid = FindChildByName(iconView, L"ContainerGrid")) {
             if (g_settings.imeIconWidth > 0) {
                 SaveWidthOnce(containerGrid);
-                containerGrid.Width(targetW);
+                containerGrid.Width(w);
                 containerGrid.MinWidth(0);
                 Thickness cm = containerGrid.Margin();
                 cm.Left = 0;
@@ -487,14 +545,36 @@ void ApplyImeStackSizing(FrameworkElement imeStack) {
             }
 
             if (auto cp = FindChildByName(containerGrid, L"ContentPresenter")) {
-                NormalizeInnerContent(cp, targetW, 0);
+                NormalizeInnerContent(cp, w, 0);
             }
         }
-        return false;
-    });
+    }
 
     imeStack.InvalidateMeasure();
     imeStack.InvalidateArrange();
+}
+
+void WatchVisibilityOnce(FrameworkElement el,
+                         winrt::weak_ref<FrameworkElement> imeStackWeak) {
+    if (!g_visibilityCallbacks) {
+        g_visibilityCallbacks.emplace();
+    }
+    for (const auto& entry : *g_visibilityCallbacks) {
+        if (auto existing = entry.element.get(); existing && existing == el) {
+            return;
+        }
+    }
+    int64_t token = el.RegisterPropertyChangedCallback(
+        UIElement::VisibilityProperty(),
+        [imeStackWeak](DependencyObject const&, DependencyProperty const&) {
+            if (g_unloading) {
+                return;
+            }
+            if (auto stack = imeStackWeak.get()) {
+                ApplyImeStackSizing(stack);
+            }
+        });
+    g_visibilityCallbacks->push_back({el, token});
 }
 
 void RestoreOrderForContainer(FrameworkElement systemTrayFrameGrid) {
@@ -1000,6 +1080,7 @@ void ApplyAll(bool restore) {
                 g_autoRevokerList->clear();
             }
 
+            UnregisterVisibilityCallbacks();
             RestoreWidths();
             RestoreMargins();
 
@@ -1035,6 +1116,7 @@ void ApplyAll(bool restore) {
                 g_savedPanelStates.reset();
                 g_savedMarginStates.reset();
                 g_savedWidthStates.reset();
+                g_visibilityCallbacks.reset();
             }
         },
         &restore);
